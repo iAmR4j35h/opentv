@@ -901,7 +901,7 @@ export interface AppState extends ConfirmationState {
   }) => Promise<ProjectMetadata>;
   updateProject: (
     projectId: string,
-    patch: Partial<Pick<ProjectMetadata, 'name' | 'description' | 'aspectRatio' | 'activeCanvasId' | 'tags'>>,
+    patch: Partial<Pick<ProjectMetadata, 'name' | 'description' | 'aspectRatio' | 'activeCanvasId' | 'tags' | 'entities'>>,
   ) => Promise<void>;
   deleteProject: (projectId: string) => Promise<boolean>;
   linkLocalFolder: (rootDir: string, name?: string) => Promise<ProjectMetadata>;

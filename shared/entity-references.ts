@@ -82,11 +82,49 @@ export function resolveEntityReference(
 ): EntityReferenceResolution {
   if (!entities?.length) return { status: 'missing' };
   const byId = matchesFor(entities, entity => entity.id === reference);
-  if (byId.length > 0) return resolveMatches(narrowByLabel(byId, label));
+  const byLabel = label ? matchesFor(entities, entity => entity.name === label) : [];
+  if (byId.length > 0) {
+    if (byId.length === 1 && (!label || byId[0].entity.name === label)) return { status: 'resolved', match: byId[0] };
+    const labeled = label ? byId.filter(match => match.entity.name === label) : byId;
+    if (labeled.length === 1) return { status: 'resolved', match: labeled[0] };
+    if (labeled.length > 1) return { status: 'ambiguous', matches: labeled };
+    // A saved mention can keep its old ID after duplicate IDs are repaired; its label still identifies the character.
+    if (byLabel.length > 0) return resolveMatches(byLabel);
+    return resolveMatches(byId);
+  }
   const byName = matchesFor(entities, entity => entity.name === reference);
   if (byName.length > 0) return resolveMatches(narrowByLabel(byName, label));
-  if (label) return resolveMatches(matchesFor(entities, entity => entity.name === label));
+  if (byLabel.length > 0) return resolveMatches(byLabel);
   return { status: 'missing' };
+}
+
+function defaultEntityId() {
+  const raw = globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  return `ent-${raw.replaceAll('-', '').slice(0, 6)}`;
+}
+
+export function resolveDuplicateEntityId(
+  entities: readonly StoryEntity[],
+  duplicateId: string,
+  selectedIndex: number,
+  createId: () => string = defaultEntityId,
+): { entities: StoryEntity[]; selectedId: string } | null {
+  const selected = entities[selectedIndex];
+  if (!selected || selected.id !== duplicateId || entities.filter(entity => entity.id === duplicateId).length <= 1) {
+    return null;
+  }
+  const used = new Set(entities.map(entity => entity.id));
+  const allocate = () => {
+    let id = createId().trim();
+    while (!id || id === duplicateId || used.has(id)) id = createId().trim();
+    used.add(id);
+    return id;
+  };
+  return {
+    entities: entities.map((entity, index) =>
+      entity.id === duplicateId && index !== selectedIndex ? { ...entity, id: allocate() } : entity),
+    selectedId: duplicateId,
+  };
 }
 
 export function ambiguousLockCharacters(
