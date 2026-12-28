@@ -2,13 +2,11 @@ import { isMap, isSeq, parseDocument } from 'yaml';
 import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
-import { hasMediaExtension, isMediaContent, isTensorSidecar } from './local-media-format.ts';
+import { hasMediaExtension, isExtraMovie, isMediaContent, isTensorSidecar, probeOutputKind } from './local-media-format.ts';
 import { isJsonStreamNumber, isStreamCount, isStreamField, isStreamNumber } from './comfy-stream-fields.ts';
 import { isHttpErrorDetail, isSerializedTransferFailure, isTransferCode, isTransferFailure } from './comfy-transfer-errors.ts';
 import { classifyDroppedFile } from '../../shared/asset-drop.ts';
-import { detectOggContainer, hasValidAiffHeader, runFfprobe } from '../media/validate-media.ts';
-import { remakeFormats, resolveMediaBinaries } from '../media/ffmpeg.ts';
-import { withMediaBuffer } from '../media/media-buffer.ts';
+import { detectOggContainer, hasValidAiffHeader } from '../media/validate-media.ts';
 import errors from '../../shared/local-image-errors.json' with { type: 'json' };
 import { localImageMime } from './local-image-format.ts';
 import { localFailure, localResponseError } from './local-diagnostics.ts';
@@ -235,37 +233,6 @@ function isArchiveSidecar(buffer: Buffer, header: string | null, filename: strin
   // A file entry or an empty archive. Never rely on the label alone.
   const signature = buffer.toString('latin1', 0, 4);
   return buffer.length >= 22 && (signature === 'PK\x03\x04' || signature === 'PK\x05\x06');
-}
-
-// A MIME type is a hint, not proof. ASF and Matroska can both start with
-// an audio stream and still contain a video track.
-const probeFormats = remakeFormats.audio + ',avi,asf,aiff,caf,ac3,eac3,amr,ape,au,dts,w64,wv,tta';
-async function probeOutputKind(buffer: Buffer, signal?: AbortSignal) {
-  // Avoid a temporary file and a process for silent MP4s. A handler box
-  // carries its track type after the flags and component type. Any possible
-  // sound track still needs FFprobe to distinguish video from cover art.
-  if (buffer.toString('latin1', 4, 8) === 'ftyp') {
-    if (buffer.readUInt32BE(0) === buffer.length) return; // File type box alone has no tracks.
-    const handler = buffer.indexOf('hdlr');
-    if (handler >= 0 && buffer.toString('latin1', handler + 12, handler + 16) === 'vide' &&
-        !buffer.includes('soun')) return;
-  }
-  const { ffprobe } = await resolveMediaBinaries();
-  if (!ffprobe) return;
-  const probe = await withMediaBuffer(buffer, 'audio', file => runFfprobe(ffprobe, file, buffer, signal, probeFormats));
-  const streams = probe?.streams ?? [];
-  // A cover image is reported as a video stream, even for an audio-only file.
-  const video = streams.find(stream => stream.codec_type === 'video' && stream.disposition?.attached_pic !== 1);
-  if (!video) {
-    if (streams.some(stream => stream.codec_type === 'audio' && stream.codec_name && stream.codec_name !== 'none')) return 'audio';
-    return;
-  }
-  // A generic /view header can hide an audio-first movie. Reuse this probe
-  // to identify the container rather than dropping the movie with the sidecars.
-  if (!video.codec_name || video.codec_name === 'none') return;
-  const formats = probe?.format?.format_name?.split(',');
-  if (formats?.includes('matroska')) return 'video/x-matroska';
-  if (formats?.includes('avi')) return 'video/x-msvideo';
 }
 
 const httpErrors = new Set(Object.entries(STATUS_CODES).flatMap(([code, reason]) =>
@@ -697,6 +664,7 @@ export async function collectComfyOutputs(
   let downloadError: Error | undefined, invalidOutput: Error | undefined, previewError: Error | undefined;
   for (const batch of [saved, previews]) {
     const outputs = [];
+    let leftOutMovie = false;
     let unsupportedVideo: Error | undefined;
     let missingOutput: Error | undefined;
     for (const item of batch) {
@@ -765,6 +733,10 @@ export async function collectComfyOutputs(
         outputs.push({ buffer, mimeType, sourceUrl });
         continue;
       }
+      if (image && await isExtraMovie(item, type, buffer, signal)) {
+        leftOutMovie = true;
+        continue;
+      }
       const declared = matchingComfyMime(Buffer.from([0]), null, filename, image)
         || matchingComfyMime(Buffer.from([0]), header, '', image)
         || (image && mediaKind(item) === 'image');
@@ -789,12 +761,11 @@ export async function collectComfyOutputs(
     if (outputs.length) {
       // The saver numbers files by position. Never compact a partially downloaded batch.
       if (missingOutput) throw missingOutput;
-      return outputs;
+      return { outputs, ...(leftOutMovie && { leftOutMovie }) };
     }
   }
   if (downloadError) throw downloadError;
   if (invalidOutput) throw invalidOutput;
   if (previewError) throw previewError;
-  const kind = image ? 'image' : 'video';
-  throw Object.assign(new Error(`Local generation completed without usable ${kind} output`), { code: 'LOCAL_OUTPUT_INVALID' });
+  throw Object.assign(new Error(`Local generation completed without usable ${image ? 'image' : 'video'} output`), { code: 'LOCAL_OUTPUT_INVALID' });
 }

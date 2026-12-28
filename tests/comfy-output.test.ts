@@ -8,7 +8,8 @@ import { once } from 'node:events';
 import { gzipSync } from 'node:zlib';
 import { it, beforeEach, type TestContext } from 'node:test';
 import { isolateLocalWorkflows } from './helpers/local-workflows.ts';
-import { makeValidPng, VALID_MP4_BUFFER } from './fixtures/media.ts';
+import { makeValidPng, VALID_MP3_BUFFER, VALID_MP4_BUFFER } from './fixtures/media.ts';
+import { resolveMediaBinaries } from '../server/media/ffmpeg.ts';
 import { generateLocalImage, generateLocalVideo } from '../server/providers/local-video.ts';
 import { localDiagnostics } from '../server/providers/local-diagnostics.ts';
 import { formatUserError } from '../web/src/utils/errorDisplay.ts';
@@ -381,6 +382,159 @@ for (const engine of ['comfyui', 'freevideo']) {
     });
   }
 }
+
+for (const [name, format] of [['still.gif'], ['still.mpg', 'image/png'], ['unknown']] as const) {
+  it('keeps a failed ' + name + ' in the image batch', async t => {
+    await assert.rejects(generateLocalImage(await workflow(t, [
+      ['first.png', png], [name, Buffer.alloc(0), undefined, 502, 'output', format], ['last.png', png],
+    ])), /HTTP 502/);
+  });
+}
+
+it('keeps a genuine GIF even if history labels it as video', async t => {
+  const result = await generateLocalImage(await workflow(t, [
+    ['still.gif', gif, 'video/mp4', 200, 'output', 'video/h264-mp4'],
+  ]));
+  assert.deepEqual(result.outputs.map(output => output.mimeType), ['image/gif']);
+});
+
+async function mixedImageBatch(t: TestContext, engine: string, type: string, middle: Candidate, count: number) {
+  const dir = await mkdtemp(join(tmpdir(), 'mixed-output-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const paths = ['frame.png', 'frame-2.png', 'frame-3.png'].slice(0, count).map(name => join(dir, name));
+  const names = /２/.test(middle[0]) ? ['img１.png', 'img３.png']
+    : middle[0].startsWith('frame') ? ['frame_00001.png', 'frame_00003.png'] : ['first.png', 'last.png'];
+  const first: Candidate = [names[0], makeValidPng(21), 'image/png', 200, type];
+  const last: Candidate = [names[1], makeValidPng(42), 'image/png', 200, type];
+  const other: Candidate = type === 'output'
+    ? ['preview.png', makeValidPng(99), 'image/png', 200, 'temp']
+    : ['expired.png', Buffer.alloc(0), undefined, 404, 'output'];
+  const { baseUrl } = await workflow(t, [other, first, middle, last]);
+  const service = new ProviderService(join(dir, 'config.json'));
+  const providerId = 'local-minimax-h3';
+  await service.upsertProvider({ id: providerId, kind: 'local-video', name: 'Test', enabled: true,
+    baseUrl, notes: 'engine=' + engine });
+  const run = (saveToPath = paths[0]) => service.generateImage({
+    providerId, model: 'local/minimax-h3-image', prompt: 'blue', saveToPath,
+  });
+  const saved = () => Promise.all(paths.map(file => readFile(file)));
+  return { first, last, paths, run, saved };
+}
+
+for (const engine of ['comfyui', 'freevideo']) {
+  for (const type of ['output', 'temp']) {
+    for (const format of ['video/gif', 'video/', 'video/h264-mp4']) {
+      it(`${engine} preserves the middle ${type} GIF labelled ${format} until a complete retry`, async t => {
+        const middle: Candidate = ['middle.GIF', gif, 'video/mp4', 200, type, format];
+        const { first, last, paths, run, saved } = await mixedImageBatch(t, engine, type, middle, 3);
+        const previous = [first[1], gif, last[1]];
+        await run();
+        assert.deepEqual(await saved(), previous);
+        first[1] = makeValidPng(3);
+        last[1] = makeValidPng(4);
+        for (const status of [404, 502, 'disconnect'] as const) {
+          middle[3] = status;
+          await assert.rejects(run(), typeof status === 'number' ? new RegExp('HTTP ' + status) : TypeError);
+          assert.deepEqual(await saved(), previous);
+        }
+        middle[3] = 200;
+        middle[1] = VALID_MP4_BUFFER;
+        middle[6] = { cutAt: 32 };
+        await assert.rejects(run(), TypeError);
+        assert.deepEqual(await saved(), previous);
+        middle[6] = undefined;
+        for (const body of [Buffer.alloc(0), Buffer.from('Bad gateway'), mp4, VALID_MP3_BUFFER]) {
+          middle[1] = body;
+          await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+          assert.deepEqual(await saved(), previous);
+        }
+        const retry = Buffer.from(gif);
+        retry[16] = 0; // Change the second palette entry.
+        middle[1] = retry;
+        assert.deepEqual((await run()).outputs.map(output => output.savedPath), paths);
+        assert.deepEqual(await saved(), [first[1], retry, last[1]]);
+      });
+    }
+    for (const [name, mime, format] of [['clip.gif', 'video/mp4', 'video/h264-mp4'], ['clip.GIF', 'application/octet-stream']]) {
+      it(`${engine} returns both ${type} frames around the movie ${name} but does not number files`, async t => {
+        const { first, last, run, saved } = await mixedImageBatch(t, engine, type, [name, VALID_MP4_BUFFER, mime, 200, type, format], 2);
+        assert.deepEqual((await run('')).outputs.map(output => output.buffer), [first[1], last[1]]);
+        await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+        await assert.rejects(saved(), { code: 'ENOENT' });
+      });
+    }
+    const extras: Candidate[] = [];
+    for (const ext of ['mpg', 'mpeg', 'ts', 'm2ts', 'AIFF', 'wma', 'wmv', 'flv']) {
+      extras.push(['aux.' + ext, Buffer.alloc(0), undefined, 404, type]);
+    }
+    for (const extra of extras) {
+      it(engine + ' keeps both ' + type + ' frames in order around ' + extra[0], async t => {
+        const { first, last, paths, run, saved } = await mixedImageBatch(t, engine, type, extra, 2);
+        const frames = [first[1], last[1]];
+        const result = await run();
+        assert.deepEqual(result.outputs.map(output => output.savedPath), paths);
+        assert.deepEqual(await saved(), frames);
+        first[3] = 502;
+        await assert.rejects(run(), /HTTP 502/);
+        assert.deepEqual(await saved(), frames);
+        first[3] = 200;
+        extra[1] = Buffer.from('Bad gateway');
+        extra[2] = 'image/png';
+        extra[3] = 200;
+        await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+        assert.deepEqual(await saved(), frames);
+      });
+    }
+  }
+}
+// The box structure is whole, but the picture data is not there.
+const zeroedMovie = Buffer.from(VALID_MP4_BUFFER);
+zeroedMovie.fill(0, zeroedMovie.indexOf('mdat') + 4);
+for (const engine of ['comfyui', 'freevideo']) {
+  for (const [name, [filename, body, mime, format]] of Object.entries({
+    'a movie in a numbered series': ['frame_00002.gif', VALID_MP4_BUFFER, 'video/mp4', 'video/h264-mp4'],
+    'a movie in a series with fullwidth numbers': ['img２.gif', VALID_MP4_BUFFER, 'video/mp4', 'video/h264-mp4'],
+    'a movie in a series with uneven separators': ['frame-0002_.gif', VALID_MP4_BUFFER, 'video/mp4', 'video/h264-mp4'],
+    'a movie labelled video/gif in the history': ['middle.gif', VALID_MP4_BUFFER, 'video/mp4', 'video/gif'],
+    'a movie labelled as a GIF in the history': ['middle.gif', VALID_MP4_BUFFER, 'video/mp4', 'image/gif'],
+    'a movie labelled as a GIF by the server': ['middle.gif', VALID_MP4_BUFFER, 'image/gif', undefined],
+    'a complete movie under the same label': ['middle.GIF', VALID_MP4_BUFFER, 'video/mp4', 'video/h264-mp4'],
+    'a movie without pictures': ['middle.gif', zeroedMovie, 'video/mp4', 'video/h264-mp4'],
+  } satisfies Record<string, [string, Buffer, string, string | undefined]>)) {
+    it(`${engine} keeps all saved files when ${name} replaces the middle one`, async t => {
+      const middle: Candidate = [filename, gif, 'image/gif', 200, 'output', format];
+      const { first, last, run, saved } = await mixedImageBatch(t, engine, 'output', middle, 3);
+      const previous = [first[1], gif, last[1]];
+      await run();
+      assert.deepEqual(await saved(), previous);
+      first[1] = makeValidPng(3);
+      last[1] = makeValidPng(4);
+      middle[1] = body;
+      middle[2] = mime;
+      await assert.rejects(run(), { code: 'LOCAL_OUTPUT_INVALID' });
+      assert.deepEqual(await saved(), previous);
+    });
+  }
+}
+
+it('saves both pictures when an extra movie shares its name with a sidecar', async t => {
+  const frames = [makeValidPng(1), makeValidPng(2)];
+  const result = await generateLocalImage(await workflow(t, [
+    ['first.png', frames[0], 'image/png'], ['clip_001.gif', VALID_MP4_BUFFER, 'video/mp4', 200, 'output', 'video/h264-mp4'],
+    ['clip_001.json', Buffer.from('{}'), 'application/json'], ['last.png', frames[1], 'image/png'],
+  ]));
+  assert.deepEqual(result.outputs.map(output => output.buffer), frames);
+});
+
+it('keeps the slot of a movie that cannot be checked without FFprobe', async t => {
+  const tools = await resolveMediaBinaries(); // the shared cached result
+  const { ffprobe } = tools;
+  t.after(() => { tools.ffprobe = ffprobe; });
+  tools.ffprobe = undefined;
+  await assert.rejects(generateLocalImage(await workflow(t, [
+    ['first.png', png], ['clip.gif', VALID_MP4_BUFFER, 'video/mp4', 200, 'output', 'video/h264-mp4'], ['last.png', png],
+  ])), { code: 'LOCAL_OUTPUT_INVALID' });
+});
 
 it('uses a complete preview batch when all saved images fail and previews include sidecars', async t => {
   const frames = [makeValidPng(1), makeValidPng(2)];

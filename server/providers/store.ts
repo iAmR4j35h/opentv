@@ -259,7 +259,7 @@ export interface MediaGenerationResult {
   providerId: string;
   predictionId?: string;
   estimatedCostUsd?: number;
-  outputs: MediaAssetBuffer[];
+  outputs: MediaAssetBuffer[]; leftOutMovie?: boolean; // see isExtraMovie
 }
 
 export { MissingProviderCredentialsError, ModelUnavailableError };
@@ -2859,9 +2859,8 @@ export class ProviderService {
         imageEdited: Boolean(local.referenceImages?.length),
         modelId: model.id,
         providerId: provider.id,
-        predictionId: res.predictionId,
+        ...res,
         estimatedCostUsd: 0,
-        outputs: res.outputs,
       }, req.saveToPath);
     }
 

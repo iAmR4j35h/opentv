@@ -345,6 +345,10 @@ async function publish(outputs: Destination[]) {
 
 export async function saveLocalMedia(result: MediaGenerationResult, target?: string, cleanup?: () => Promise<void>) {
   if (!target || !result.outputs.length) return result;
+  if (result.leftOutMovie) {
+    // The movie may stand for a failed picture. The numbered files would then shift over saved ones.
+    throw Object.assign(new Error('Local generation completed without usable output'), { code: 'LOCAL_OUTPUT_INVALID' });
+  }
   const ext = path.extname(target);
   const stem = ext ? target.slice(0, -ext.length) : target;
   const outputs = result.outputs.map((output, i) => ({
