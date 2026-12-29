@@ -1,25 +1,24 @@
-import { entitiesForId, resolveDuplicateEntityId } from '@shared/entity-references';
-import type { ProjectMetadata, StoryEntity } from '@shared/types';
+import { entitiesForId, lockCandidateKey } from '@shared/entity-references';
+import type { StoryEntity } from '@shared/types';
+import type { AppState } from './useAppStore';
 
 export async function recoverAmbiguousCharacterLock(input: {
   projectId: string | null;
+  canvasId: string;
+  nodeId: string;
   entities: readonly StoryEntity[] | undefined;
   characterId: string;
   selected: StoryEntity;
-  selectedIndex?: number;
-  updateProject: (
-    projectId: string,
-    patch: Partial<Pick<ProjectMetadata, 'entities'>>,
-  ) => Promise<void>;
-  readEntities: () => readonly StoryEntity[] | undefined;
+  confirmProject?: () => Promise<boolean>;
+  updateProject: AppState['updateProject'];
 }): Promise<boolean> {
-  const { projectId, characterId, selected, selectedIndex, entities = [] } = input;
-  if (!projectId || selected.id !== characterId || entitiesForId(entities, characterId).length <= 1) return false;
-  const index = entities.indexOf(selected) >= 0 ? entities.indexOf(selected) : (selectedIndex ?? -1);
-  if (index < 0 || entities[index]?.id !== characterId) return false;
-  const repaired = resolveDuplicateEntityId(entities, characterId, index);
-  if (!repaired) return false;
-  await input.updateProject(projectId, { entities: repaired.entities });
-  return Boolean(input.readEntities()?.some(entity =>
-    entity.id === characterId && entity.name === selected.name && entity.refNodeId === selected.refNodeId));
+  const { projectId, canvasId, nodeId, characterId, selected, confirmProject } = input;
+  const matches = entitiesForId(input.entities, characterId, canvasId, nodeId);
+  if (!projectId || matches.length < 2 || !matches.some(match => match.entity === selected)) return false;
+  if (confirmProject && !await confirmProject()) return false;
+  return input.updateProject(projectId, { characterLockRepair: {
+    canvasId, nodeId, characterId, selected: lockCandidateKey(selected),
+    candidates: matches.map(({ entity }) => lockCandidateKey(entity)).sort(),
+    scope: confirmProject ? 'project' : 'shot',
+  } });
 }

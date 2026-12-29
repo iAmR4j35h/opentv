@@ -1,6 +1,6 @@
 {
   "zh": {
-    "base": "角色一致性锁定包含重复的角色 ID，无法确定要使用的角色。请先为这些角色设置不同的 ID 或移除歧义引用后再运行。",
+    "base": "角色一致性锁定中的 ID 对应多个角色。请为当前镜头选择角色，或移除歧义引用后再运行。",
     "detailPrefix": "（",
     "match": "ID「{id}」匹配：{names}",
     "namesSeparator": "、",
@@ -8,7 +8,7 @@
     "detailSuffix": "）"
   },
   "en": {
-    "base": "The character consistency lock contains duplicate character IDs, so the intended character is ambiguous. Give these characters distinct IDs or remove the ambiguous reference before running.",
+    "base": "The character consistency lock matches multiple characters. Choose a character for this shot or remove the ambiguous reference before running.",
     "detailPrefix": " (",
     "match": "ID \"{id}\" matches: {names}",
     "namesSeparator": ", ",

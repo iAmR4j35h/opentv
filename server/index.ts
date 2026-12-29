@@ -805,12 +805,7 @@ export async function createServer(
 
   const handleProjectUpdate = async (c: { req: { param: (k: string) => string; json: () => Promise<unknown> }; json: (d: unknown) => Response }) => {
     const projectId = c.req.param('id');
-    const patch = (await c.req.json()) as Partial<
-      Pick<
-        ProjectMetadata,
-        'name' | 'description' | 'kind' | 'aspectRatio' | 'activeCanvasId' | 'coverAssetPath' | 'entities' | 'tags'
-      >
-    >;
+    const patch = (await c.req.json()) as Parameters<ProjectStore['updateProject']>[1];
     const project = await store.updateProject(projectId, patch);
     emitEvent({
       type: 'project:updated',

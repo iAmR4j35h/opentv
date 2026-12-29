@@ -249,9 +249,11 @@ test('creator chooses the intended lock character in the banner, then saves, reo
       });
       const { CharacterLockAmbiguity } = await server.ssrLoadModule('/src/components/canvas/CharacterLockAmbiguity.tsx');
       const html = renderToStaticMarkup(React.createElement(CharacterLockAmbiguity, {
-        canvas: diskCanvas, entities: diskProject.entities,
+        canvas: diskCanvas, node: beforeNode, entities: diskProject.entities,
       }));
       assert.match(html, /data-testid="character-lock-ambiguity"/);
+      assert.match(html, /this shot/);
+      assert.match(html, /every shot on every canvas/);
       for (const name of ['Alex', 'Mira', 'Sam']) assert.match(html, new RegExp(`>${name}<`));
 
       const samIndex = diskProject.entities!.findIndex(item => item.name === 'Sam');
@@ -262,9 +264,9 @@ test('creator chooses the intended lock character in the banner, then saves, reo
         entities: useAppStore.getState().projects.find((item: ProjectMetadata) => item.id === ids[0])?.entities,
         characterId: 'c1',
         selected: sam,
-        selectedIndex: samIndex,
+        canvasId: ids[1], nodeId: 'shot',
+        confirmProject: async () => true,
         updateProject: useAppStore.getState().updateProject,
-        readEntities: () => useAppStore.getState().projects.find((item: ProjectMetadata) => item.id === ids[0])?.entities,
       }), true);
 
       const reopened = new ProjectStore(root);
@@ -322,3 +324,104 @@ test('direct MCP validation failures keep ambiguous character details', () => {
   assert.match(message, /c1/);
   for (const name of ['Alex', 'Mira', 'Sam']) assert.match(message, new RegExp(name));
 });
+
+async function recoveryClient(t: TestContext, store: ProjectStore, projectId: string) {
+  const { useAppStore, api, server } = await loadCanvasStore(t);
+  const project = await store.getProject(projectId);
+  useAppStore.setState({ projects: [project], activeProjectId: projectId, pushToast: () => {} });
+  api.updateProject = store.updateProject.bind(store);
+  const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
+  return (canvasId: string, nodeId: string, name: string, entities = project.entities!, confirmProject?: () => Promise<boolean>) =>
+    recoverAmbiguousCharacterLock({
+      projectId, canvasId, nodeId, confirmProject, characterId: 'c1', entities,
+      selected: entities.find(e => e.name === name),
+      updateProject: useAppStore.getState().updateProject,
+    });
+}
+
+test('recovery preserves queued additions, reordering and voice edits', async t => {
+  const { store, ids, root } = await setup(t);
+  const choose = await recoveryClient(t, store, ids[0]);
+  const newer = [entity('c3', 'Lee', 'Guest', 'coat'), ...duplicateCast.slice().reverse()]
+    .map(e => ({ ...e, voiceId: 'new-' + e.name }));
+  const [, success] = await Promise.all([store.updateProject(ids[0], { entities: newer }), choose(ids[1], 'shot', 'Sam')]);
+  assert.equal(success, true);
+  const saved = (await new ProjectStore(root).getProject(ids[0])).entities!;
+  assert.deepEqual(saved.map(e => [e.name, e.voiceId]), newer.map(e => [e.name, e.voiceId]));
+  assert.equal(new Set(saved.map(e => e.id)).size, newer.length);
+});
+
+test('conflicting stale choices cannot overwrite the first repair', async t => {
+  const { store, ids, root } = await setup(t);
+  const choose = await recoveryClient(t, store, ids[0]);
+  assert.equal(await choose(ids[1], 'shot', 'Sam'), true);
+  const first = await store.getProject(ids[0]);
+  assert.equal(await choose(ids[1], 'shot', 'Mira'), false);
+  assert.deepEqual(await new ProjectStore(root).getProject(ids[0]), first);
+});
+
+test('declining a project-wide choice leaves the project untouched', async t => {
+  const { store, ids, root } = await setup(t);
+  const choose = await recoveryClient(t, store, ids[0]);
+  const before = await store.getProject(ids[0]);
+  const decline = t.mock.fn(async () => false);
+  assert.equal(await choose(ids[1], 'shot', 'Sam', before.entities, decline), false);
+  assert.equal(decline.mock.callCount(), 1);
+  assert.deepEqual(await new ProjectStore(root).getProject(ids[0]), before);
+});
+
+test('failed recovery saves never report success from cached duplicates', async t => {
+  const { store, ids } = await setup(t);
+  t.mock.method(store, 'updateProject', async () => { throw new Error('disk full'); });
+  const choose = await recoveryClient(t, store, ids[0]);
+  assert.equal(await choose(ids[1], 'shot', 'Sam'), false);
+});
+
+for (const reversed of [false, true]) {
+  test(`independent shots within and across canvases (reversed=${reversed})`, async t => {
+    const cast = reversed ? duplicateCast.slice().reverse() : duplicateCast;
+    const { root, store, ids } = await setup(t, cast);
+    const [projectId, canvasId] = ids;
+    await store.addNode(...ids, { id: 'second', type: 'image', data: { label: 'Mira', prompt: 'rain' } });
+    const other = await store.createCanvas(projectId, { nodes: (await store.getCanvas(...ids)).nodes.slice(0, 1) });
+    await store.updateCanvas(projectId, other.id, { consistencyLock: { locked: true, characterIds: ['c1', 'c2'] } });
+    await mkdir(path.join(root, projectId, 'assets', 'refs'), { recursive: true });
+    for (const e of cast) await writeFile(path.join(root, projectId, e.refAssetPath!), VALID_PNG_BUFFER);
+    const choose = await recoveryClient(t, store, projectId);
+    assert.equal(await choose(canvasId, 'shot', 'Sam'), true);
+    const calls: string[][] = [];
+    const prompts: string[] = [];
+    const providers: ProviderGatewayLike = {
+      async generateImage(input) {
+        prompts.push(input.prompt);
+        calls.push((input.consistencyImagePaths ?? []).map(file => path.basename(file)).sort());
+        return { outputs: [], model: 'image' };
+      },
+      async generateText() { throw new Error('unexpected'); },
+      async generateVideo() { throw new Error('unexpected'); },
+      async generateAudio() { throw new Error('unexpected'); },
+    };
+    const run = (id: string, node: string) =>
+      new WorkflowExecutor(new ProjectStore(root), providers).runNode(projectId, id, node, { guarded: true });
+    for (const [id, node] of [[canvasId, 'second'], [other.id, 'shot']]) {
+      await assert.rejects(run(id, node), { code: 'consistency_character_ambiguous' });
+      const current = await new ProjectStore(root).getProject(projectId);
+      // The other canvas can still have its original cast snapshot open.
+      assert.equal(await choose(id, node, 'Mira', id === canvasId ? current.entities : cast), true);
+    }
+    assert.deepEqual(calls, []);
+    await run(canvasId, 'shot');
+    await run(canvasId, 'second');
+    await run(other.id, 'shot');
+    assert.deepEqual(calls, [['nora.png', 'sam.png'], ['mira.png', 'nora.png'], ['mira.png', 'nora.png']]);
+    assert.deepEqual(prompts.map(prompt => cast.filter(e => prompt.includes(e.visualPrompt)).map(e => e.name).sort()),
+      [['Nora', 'Sam'], ['Mira', 'Nora'], ['Mira', 'Nora']]);
+    const saved = (await new ProjectStore(root).getProject(projectId)).entities!;
+    assert.equal(saved.length, cast.length);
+    for (const [index, original] of cast.entries()) {
+      for (const [key, value] of Object.entries(original)) {
+        if (key !== 'id' || original.id === 'c2') assert.equal(saved[index][key as keyof StoryEntity], value);
+      }
+    }
+  });
+}

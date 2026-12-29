@@ -1099,7 +1099,7 @@ export function collectConsumedNodeMediaRefs(
   if (lock?.locked && (effectiveNode.type === 'image' || effectiveNode.type === 'video')) {
     const nodesById = new Map((canvas?.nodes ?? []).map((n) => [n.id, n]));
     for (const charId of lock.characterIds ?? []) {
-      for (const { entity } of entitiesForId(options.entities, charId)) {
+      for (const { entity } of entitiesForId(options.entities, charId, canvas?.id, effectiveNode.id)) {
         if (entity.refAssetPath && isLocalRelativeMediaPath(entity.refAssetPath)) {
           consistencyImageEntries.push({
             key: entity.refAssetPath.trim(),

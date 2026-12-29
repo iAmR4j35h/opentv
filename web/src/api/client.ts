@@ -387,7 +387,7 @@ export const api = {
 
   async updateProject(
     projectId: string,
-    patch: Partial<Pick<ProjectMetadata, 'name' | 'description' | 'aspectRatio' | 'activeCanvasId' | 'tags' | 'entities'>>,
+    patch: Partial<Pick<ProjectMetadata, 'name' | 'description' | 'aspectRatio' | 'activeCanvasId' | 'tags'>> & { characterLockRepair?: import('@shared/entity-references').CharacterLockRepair },
   ): Promise<ProjectMetadata> {
     const data = await request<unknown>(`/projects/${encodeURIComponent(projectId)}`, {
       method: 'PATCH',

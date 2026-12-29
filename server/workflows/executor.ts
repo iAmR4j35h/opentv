@@ -1107,7 +1107,7 @@ export class WorkflowExecutor {
 
     const framesOnly = node.type === 'video' && resolveCanvasVideoMode(canvas, node, true) === 'first-last-frame';
     for (const charId of lock.characterIds ?? []) {
-      const matches = entitiesForId(project.entities, charId);
+      const matches = entitiesForId(project.entities, charId, canvas.id, node.id);
       for (const { entity } of matches) {
         if (entity.visualPrompt?.trim()) promptSnippets.push(`${entity.name}: ${entity.visualPrompt.trim()}`);
         if (framesOnly) continue;

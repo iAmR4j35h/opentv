@@ -3328,7 +3328,7 @@ const StandardNodeParamDock: React.FC<NodeParamDockProps> = ({
           <div role="alert" className="otv-dock-status-banner" data-testid="dock-lipsync-conflict">
             {conflict.message}
           </div>
-        )}<CharacterLockAmbiguity canvas={canvas} entities={activeProjectEntities} />
+        )}<CharacterLockAmbiguity canvas={canvas} node={node} entities={activeProjectEntities} />
         {mediaIssue && (
           <div role="alert" className="otv-dock-status-banner" data-testid="dock-invalid-media-banner">
             <div className="otv-muted">{mediaIssue.message}</div>
