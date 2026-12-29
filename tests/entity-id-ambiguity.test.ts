@@ -8,6 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { AgentRuntime } from '../server/agents/runtime.ts';
 import { buildTurnContext } from '../server/agents/turn-context.ts';
 import { mutationMessage } from '../server/mcp/tool-failure.ts';
+import { extractProjectEntities } from '../server/projects/entities.ts';
 import { ProjectStore } from '../server/projects/store.ts';
 import { applyProjectUpdate, type ProjectPatchObject } from '../server/projects/project-update.ts';
 import { ProviderService } from '../server/providers/store.ts';
@@ -377,6 +378,85 @@ test('failed recovery saves never report success from cached duplicates', async 
   const choose = await recoveryClient(t, store, ids[0]);
   assert.equal(await choose(ids[1], 'shot', 'Sam'), false);
 });
+
+for (const reversed of [false, true]) for (const mode of ['extraction', 'saved-collision'] as const) {
+  test(`${mode} keeps remaining shots recoverable after Sam's assignment (reversed=${reversed})`, async t => {
+    const cast = reversed ? duplicateCast.slice().reverse() : duplicateCast;
+    const { root, store, ids } = await setup(t, cast);
+    const [projectId, canvasId] = ids;
+    await store.addNode(...ids, { id: 'second', type: 'image', data: { label: 'Mira', prompt: 'rain' } });
+    await mkdir(path.join(root, projectId, 'assets', 'refs'), { recursive: true });
+    for (const item of cast) await writeFile(path.join(root, projectId, item.refAssetPath!), VALID_PNG_BUFFER);
+    const choose = await recoveryClient(t, store, projectId);
+    assert.equal(await choose(canvasId, 'shot', 'Sam'), true);
+
+    if (mode === 'extraction') {
+      const providers = {
+        async generateText() {
+          return { text: JSON.stringify({ characters: [{ id: 'c1', name: 'Lee', description: 'Scout', visualPrompt: 'green hood' }], shots: [] }), model: 'text' };
+        },
+      } as unknown as ProviderGatewayLike;
+      await extractProjectEntities(store, providers, projectId, { text: 'Lee arrives', createCharacterNodes: false });
+    } else {
+      const current = await store.getProject(projectId);
+      await store.updateProject(projectId, {
+        entities: [...current.entities!, entity('c1', 'Lee', 'Scout', 'green hood')],
+      });
+    }
+
+    const reopened = new ProjectStore(root);
+    const after = await reopened.getProject(projectId);
+    const lee = after.entities!.find(item => item.name === 'Lee')!;
+    if (mode === 'extraction') {
+      assert.notEqual(lee.id, 'c1');
+      assert.equal(lee.lockRecovery?.legacyId, 'c1');
+      assert.deepEqual(lee.lockRecovery?.shots, []);
+    }
+    const sam = after.entities!.find(item => item.name === 'Sam')!;
+    assert.deepEqual(sam.lockRecovery, { legacyId: 'c1', shots: [{ canvasId, nodeId: 'shot' }] });
+
+    const canvas = await reopened.getCanvas(...ids);
+    const second = canvas.nodes.find(node => node.id === 'second')!;
+    const issue = validateCanvasNodeInputs(canvas, second, { entities: after.entities, locale: 'en-US' });
+    assert.equal(issue?.code, 'consistency_character_ambiguous');
+    for (const name of ['Lee', 'Mira', 'Sam']) assert.match(issue!.message, new RegExp(name));
+    assert.equal(await choose(canvasId, 'second', 'Mira', after.entities), true);
+
+    const saved = await new ProjectStore(root).getProject(projectId);
+    const savedCanvas = await new ProjectStore(root).getCanvas(...ids);
+    const samAfter = saved.entities!.find(item => item.name === 'Sam')!;
+    assert.deepEqual(samAfter.lockRecovery, { legacyId: 'c1', shots: [{ canvasId, nodeId: 'shot' }] });
+    const miraAfter = saved.entities!.find(item => item.name === 'Mira')!;
+    assert.deepEqual(miraAfter.lockRecovery, { legacyId: 'c1', shots: [{ canvasId, nodeId: 'second' }] });
+    const leeAfter = saved.entities!.find(item => item.name === 'Lee')!;
+    assert.notEqual(leeAfter.id, 'c1');
+    assert.deepEqual(leeAfter.lockRecovery, { legacyId: 'c1', shots: [] });
+    assert.equal(new Set(saved.entities!.map(item => item.id)).size, saved.entities!.length);
+    for (const nodeId of ['shot', 'second']) {
+      const node = savedCanvas.nodes.find(item => item.id === nodeId)!;
+      assert.equal(validateCanvasNodeInputs(savedCanvas, node, { entities: saved.entities, locale: 'en-US' }), null);
+    }
+
+    const calls: string[][] = [];
+    const prompts: string[] = [];
+    const providers = {
+      async generateText() { throw new Error('unexpected'); },
+      async generateImage(input) {
+        prompts.push(input.prompt);
+        calls.push((input.consistencyImagePaths ?? []).map(file => path.basename(file)).sort());
+        return { outputs: [], model: 'image' };
+      },
+      async generateVideo() { throw new Error('unexpected'); },
+      async generateAudio() { throw new Error('unexpected'); },
+    } satisfies ProviderGatewayLike;
+    const executor = new WorkflowExecutor(new ProjectStore(root), providers);
+    await executor.runNode(projectId, canvasId, 'shot', { guarded: true });
+    await executor.runNode(projectId, canvasId, 'second', { guarded: true });
+    assert.deepEqual(calls, [['nora.png', 'sam.png'], ['mira.png', 'nora.png']]);
+    assert.deepEqual(prompts.map(prompt => cast.filter(item => prompt.includes(item.visualPrompt)).map(item => item.name).sort()),
+      [['Nora', 'Sam'], ['Mira', 'Nora']]);
+  });
+}
 
 for (const reversed of [false, true]) {
   test(`independent shots within and across canvases (reversed=${reversed})`, async t => {

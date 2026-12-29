@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { entitiesForId, lockCandidateKey, resolveDuplicateEntityId, type CharacterLockRepair } from '../../shared/entity-references.ts';
 import { NodeValidationError } from '../../shared/node-validation.ts';
 import type { CanvasDocument, ProjectMetadata, StoryEntity } from '../../shared/types.ts';
@@ -33,17 +34,35 @@ export function repairCharacterLock(canvas: CanvasDocument, entities: StoryEntit
     staleChoice();
   }
 
-  const { index, entity } = choices[0];
+  const { index } = choices[0];
   const shot = { canvasId, nodeId };
   if (matches.every(match => !match.entity.lockRecovery)) {
     const result = resolveDuplicateEntityId(entities, characterId, index, scope === 'shot' ? shot : undefined);
     if (result) return result.entities;
   }
   // Never replace another shot's decision with a stale project-wide choice.
-  if (scope !== 'shot' || !entity.lockRecovery ||
-      !matches.every(match => match.entity.lockRecovery?.legacyId === characterId)) {
-    staleChoice();
-  }
-  const shots = [...entity.lockRecovery.shots, shot];
-  return entities.map((item, i) => i === index ? { ...item, lockRecovery: { legacyId: characterId, shots } } : item);
+  if (scope !== 'shot') staleChoice();
+  const used = new Set(entities.flatMap(item =>
+    [item.id, item.lockRecovery?.legacyId].filter((id): id is string => Boolean(id))));
+  const allocate = () => {
+    let id: string;
+    do id = `ent-${randomUUID().slice(0, 6)}`; while (used.has(id));
+    used.add(id);
+    return id;
+  };
+  const matched = new Set(matches.map(match => match.index));
+  return entities.map((item, i) => {
+    if (!matched.has(i)) return item;
+    if (item.lockRecovery?.legacyId === characterId) {
+      if (i !== index) return item;
+      const exists = item.lockRecovery.shots.some(s => s.canvasId === canvasId && s.nodeId === nodeId);
+      return exists ? item : { ...item, lockRecovery: { legacyId: characterId, shots: [...item.lockRecovery.shots, shot] } };
+    }
+    // Saved collision from an older extraction: move the new candidate into the recovery group.
+    return {
+      ...item,
+      id: allocate(),
+      lockRecovery: { legacyId: characterId, shots: i === index ? [shot] : [] },
+    };
+  });
 }

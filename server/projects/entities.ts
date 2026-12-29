@@ -13,6 +13,7 @@ import { LinkError } from '../providers/link.ts';
 import { emitEvent } from '../events.ts';
 import type { ProviderGatewayLike } from '../workflows/executor.ts';
 import { computeStructuralCanvasRevision } from './canvas-revision.ts';
+import { mergeExtractedEntities } from './entity-merge.ts';
 import { CanvasRevisionConflictError, type ProjectStore, readJsonFile, writeJsonAtomic } from './store.ts';
 
 const CAST_VOICES = ['Zephyr', 'Puck', 'Kore', 'Fenrir'] as const;
@@ -249,26 +250,7 @@ ${sourceText}
   if (!extracted.length) return { entities: project.entities ?? [], project, canvas, createdNodes: [] };
 
   // Merge with existing entities by name (preserving existing refAssetPath / refNodeId if present)
-  const merged = [...(project.entities ?? [])];
-  const characters: StoryEntity[] = [];
-  for (const ent of extracted) {
-    const idx = merged.findIndex(
-      (e) => e.name.toLowerCase() === ent.name.toLowerCase() && e.kind === ent.kind,
-    );
-    if (idx >= 0) {
-      merged[idx] = {
-        ...merged[idx],
-        ...ent,
-        id: merged[idx].id,
-        refAssetPath: merged[idx].refAssetPath,
-        refNodeId: merged[idx].refNodeId,
-      };
-    } else {
-      merged.push(ent);
-    }
-    // Preserve earlier casts without creating sheets or presets for unrelated scripts.
-    if (ent.kind === 'character') characters.push(idx >= 0 ? merged[idx] : ent);
-  }
+  const { merged, characters } = mergeExtractedEntities(project.entities ?? [], extracted);
 
   const createdNodes: CanvasNode[] = [];
   if (opts.createCharacterNodes && canvas && characters.length) {
