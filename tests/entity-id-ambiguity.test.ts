@@ -9,6 +9,7 @@ import { AgentRuntime } from '../server/agents/runtime.ts';
 import { buildTurnContext } from '../server/agents/turn-context.ts';
 import { mutationMessage } from '../server/mcp/tool-failure.ts';
 import { ProjectStore } from '../server/projects/store.ts';
+import { applyProjectUpdate, type ProjectPatchObject } from '../server/projects/project-update.ts';
 import { ProviderService } from '../server/providers/store.ts';
 import { NodeValidationError, WorkflowExecutor, type ProviderGatewayLike } from '../server/workflows/executor.ts';
 import { collectConsumedNodeMediaRefs, validateCanvasNodeInputs, validateCanvasWorkflowInputs } from '../shared/node-validation.ts';
@@ -238,8 +239,8 @@ test('creator chooses the intended lock character in the banner, then saves, reo
       })?.code, 'consistency_character_ambiguous');
 
       const { useAppStore, api, server } = await loadCanvasStore(t);
-      api.updateProject = async (projectId: string, patch: Parameters<ProjectStore['updateProject']>[1]) =>
-        store.updateProject(projectId, patch);
+      api.updateProject = async (projectId: string, patch: ProjectPatchObject) =>
+        applyProjectUpdate(store, projectId, patch);
       t.mock.method(React, 'useSyncExternalStore', (_sub: unknown, read: () => unknown) => read());
       useAppStore.setState({
         locale: 'en-US', activeProjectId: ids[0], activeCanvasId: ids[1],
@@ -329,7 +330,7 @@ async function recoveryClient(t: TestContext, store: ProjectStore, projectId: st
   const { useAppStore, api, server } = await loadCanvasStore(t);
   const project = await store.getProject(projectId);
   useAppStore.setState({ projects: [project], activeProjectId: projectId, pushToast: () => {} });
-  api.updateProject = store.updateProject.bind(store);
+  api.updateProject = (projectId: string, patch: ProjectPatchObject) => applyProjectUpdate(store, projectId, patch);
   const { recoverAmbiguousCharacterLock } = await server.ssrLoadModule('/src/store/characterLockRecovery.ts');
   return (canvasId: string, nodeId: string, name: string, entities = project.entities!, confirmProject?: () => Promise<boolean>) =>
     recoverAmbiguousCharacterLock({
