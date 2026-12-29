@@ -2,7 +2,7 @@ import { entitiesForId, lockCandidateKey, resolveDuplicateEntityId, type Charact
 import { NodeValidationError } from '../../shared/node-validation.ts';
 import type { CanvasDocument, ProjectMetadata, StoryEntity } from '../../shared/types.ts';
 
-export type ProjectPatch = Partial<Pick<ProjectMetadata, 'name' | 'description' | 'kind' | 'aspectRatio' | 'activeCanvasId' |
+export type ProjectPatchObject = Partial<Pick<ProjectMetadata, 'name' | 'description' | 'kind' | 'aspectRatio' | 'activeCanvasId' |
   'coverAssetPath' | 'entities' | 'tags' | 'sourceTemplateId'>> & { characterLockRepair?: CharacterLockRepair };
 
 function staleChoice(): never {

@@ -1,5 +1,4 @@
 import { canvasSaves } from './canvas-saves.ts';
-import { repairCharacterLock, type ProjectPatch } from './project-update.ts';
 import { normalizeGroups } from '../../shared/canvas-groups.ts';
 import { withFileLock } from './project-file-lock.ts';
 import { LibraryWriter } from './library-lock.ts';
@@ -630,17 +629,18 @@ export class ProjectStore {
     return { project, canvas };
   }
 
-  async updateProject(projectId: string, patch: ProjectPatch, options?: { onlyIfNoCover?: boolean }): Promise<ProjectMetadata> {
+  async updateProject(
+    projectId: string,
+    patch: Partial<Pick<ProjectMetadata, 'name' | 'description' | 'kind' | 'aspectRatio' | 'activeCanvasId' |
+      'coverAssetPath' | 'entities' | 'tags' | 'sourceTemplateId'>> | ((project: ProjectMetadata) => Pick<ProjectMetadata, 'entities'>),
+    options?: { onlyIfNoCover?: boolean },
+  ): Promise<ProjectMetadata> {
     return this.withMetadataWrite(projectId, async () => {
       const project = await this.getProject(projectId);
       if (options?.onlyIfNoCover && project.coverAssetPath) return project;
-      const { characterLockRepair: repair, ...fields } = patch;
-      const changes = repair
-        ? { entities: repairCharacterLock(await this.readCanvas(project, repair.canvasId), project.entities, repair) }
-        : fields;
       const updated: ProjectMetadata = {
         ...project,
-        ...changes,
+        ...(typeof patch === 'function' ? patch(project) : patch),
         archivedTakeUsage: project.archivedTakeUsage,
         totalCostUsd: project.totalCostUsd,
         videoOrders: project.videoOrders,
