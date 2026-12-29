@@ -13,7 +13,6 @@ import { LinkError } from '../providers/link.ts';
 import { emitEvent } from '../events.ts';
 import type { ProviderGatewayLike } from '../workflows/executor.ts';
 import { computeStructuralCanvasRevision } from './canvas-revision.ts';
-import { mergeExtractedEntities } from './entity-merge.ts';
 import { CanvasRevisionConflictError, type ProjectStore, readJsonFile, writeJsonAtomic } from './store.ts';
 
 const CAST_VOICES = ['Zephyr', 'Puck', 'Kore', 'Fenrir'] as const;
@@ -87,7 +86,7 @@ function deterministicFallbackEntities(text: string): StoryEntity[] {
   return entities;
 }
 
-function normalizeEntities(raw: unknown): StoryEntity[] {
+function normalizeEntities(raw: unknown, existing: readonly StoryEntity[] = []): StoryEntity[] {
   // Some providers return the script format (characters + shots) instead.
   const result = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
   const arr = Array.isArray(raw) ? raw : result.entities ?? result.characters;
@@ -96,6 +95,16 @@ function normalizeEntities(raw: unknown): StoryEntity[] {
   let voiceCounter = 0;
   const out: StoryEntity[] = [];
   const seenNames = new Set<string>();
+  const usedIds = new Set(existing.flatMap(entity =>
+    [entity.id, entity.lockRecovery?.legacyId].filter((id): id is string => Boolean(id))));
+  const legacyIds = new Set(existing.flatMap(entity =>
+    entity.lockRecovery?.legacyId ? [entity.lockRecovery.legacyId] : []));
+  const allocate = () => {
+    let id: string;
+    do id = `ent-${randomUUID().slice(0, 6)}`; while (usedIds.has(id));
+    usedIds.add(id);
+    return id;
+  };
 
   for (const item of arr) {
     if (!item || typeof item !== 'object') continue;
@@ -121,8 +130,24 @@ function normalizeEntities(raw: unknown): StoryEntity[] {
           )
         : undefined;
 
+    const existingMatch = existing.find(e => e.name.toLowerCase() === name.toLowerCase() && e.kind === kind);
+    let id = String(rec.id || '');
+    let legacyId: string | undefined;
+    if (existingMatch) {
+      id = existingMatch.id;
+    } else if (!id) {
+      id = allocate();
+    } else if (legacyIds.has(id)) {
+      legacyId = id;
+      id = allocate();
+    } else if (usedIds.has(id)) {
+      id = allocate();
+    } else {
+      usedIds.add(id);
+    }
+
     out.push({
-      id: String(rec.id || `ent-${randomUUID().slice(0, 6)}`),
+      id,
       name,
       kind,
       description: String(rec.description || `${name}`),
@@ -130,6 +155,7 @@ function normalizeEntities(raw: unknown): StoryEntity[] {
         rec.visualPrompt || rec.visual_prompt || rec.promptAnchor || rec.description || name,
       ),
       ...(voiceId ? { voiceId } : {}),
+      ...(legacyId ? { lockRecovery: { legacyId, shots: [] } } : {}),
     });
   }
 
@@ -231,7 +257,7 @@ ${sourceText}
         `你是 ${BRAND.displayName} 影视制片美术总监。只输出合法 JSON 对象，确保 character 的 visualPrompt 精准、可直接用于角色三视图和分镜生成。`,
       responseFormatJson: true,
     });
-    extracted = normalizeEntities(extractJsonArrayOrObject(llmRes.text));
+    extracted = normalizeEntities(extractJsonArrayOrObject(llmRes.text), project.entities);
     modelSucceeded = extracted.length > 0;
   } catch (error) {
     opts.signal?.throwIfAborted();
@@ -250,7 +276,26 @@ ${sourceText}
   if (!extracted.length) return { entities: project.entities ?? [], project, canvas, createdNodes: [] };
 
   // Merge with existing entities by name (preserving existing refAssetPath / refNodeId if present)
-  const { merged, characters } = mergeExtractedEntities(project.entities ?? [], extracted);
+  const merged = [...(project.entities ?? [])];
+  const characters: StoryEntity[] = [];
+  for (const ent of extracted) {
+    const idx = merged.findIndex(
+      (e) => e.name.toLowerCase() === ent.name.toLowerCase() && e.kind === ent.kind,
+    );
+    if (idx >= 0) {
+      merged[idx] = {
+        ...merged[idx],
+        ...ent,
+        id: merged[idx].id,
+        refAssetPath: merged[idx].refAssetPath,
+        refNodeId: merged[idx].refNodeId,
+      };
+    } else {
+      merged.push(ent);
+    }
+    // Preserve earlier casts without creating sheets or presets for unrelated scripts.
+    if (ent.kind === 'character') characters.push(idx >= 0 ? merged[idx] : ent);
+  }
 
   const createdNodes: CanvasNode[] = [];
   if (opts.createCharacterNodes && canvas && characters.length) {
